@@ -170,3 +170,49 @@ class AMDChatbot {
 
 // Start the plugin engine once WordPress has loaded all plugins.
 add_action('plugins_loaded', array('AMDChatbot', 'get_instance'));
+
+/**
+ * Get secure encryption key derived from WordPress configuration salts.
+ */
+function amd_chatbot_get_encryption_key() {
+    $salt = defined('SECURE_AUTH_KEY') ? SECURE_AUTH_KEY : '';
+    if (empty($salt) && defined('AUTH_KEY')) {
+        $salt = AUTH_KEY;
+    }
+    if (empty($salt)) {
+        $salt = 'amd_default_fallback_salt_39824';
+    }
+    return hash_hmac('sha256', 'amd_chatbot_key_derivation_v1', $salt, true);
+}
+
+/**
+ * Encrypt a string using AES-256-CBC.
+ */
+function amd_chatbot_encrypt_key($plaintext) {
+    if (empty($plaintext)) {
+        return '';
+    }
+    $key = amd_chatbot_get_encryption_key();
+    $iv_length = openssl_cipher_iv_length('aes-256-cbc');
+    $iv = openssl_random_pseudo_bytes($iv_length);
+    $ciphertext = openssl_encrypt($plaintext, 'aes-256-cbc', $key, OPENSSL_RAW_DATA, $iv);
+    return base64_encode($iv . $ciphertext);
+}
+
+/**
+ * Decrypt a string using AES-256-CBC.
+ */
+function amd_chatbot_decrypt_key($cipher_base64) {
+    if (empty($cipher_base64)) {
+        return '';
+    }
+    $data = base64_decode($cipher_base64);
+    $key = amd_chatbot_get_encryption_key();
+    $iv_length = openssl_cipher_iv_length('aes-256-cbc');
+    if (strlen($data) <= $iv_length) {
+        return '';
+    }
+    $iv = substr($data, 0, $iv_length);
+    $ciphertext = substr($data, $iv_length);
+    return openssl_decrypt($ciphertext, 'aes-256-cbc', $key, OPENSSL_RAW_DATA, $iv);
+}

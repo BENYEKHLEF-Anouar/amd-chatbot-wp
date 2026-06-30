@@ -29,6 +29,7 @@ $options = array(
     'amd_chatbot_appearance',
     'amd_chatbot_exclusions',
     'amd_chatbot_db_version',
+    'amd_chatbot_keys',
 );
 foreach ($options as $option) {
     delete_option($option);

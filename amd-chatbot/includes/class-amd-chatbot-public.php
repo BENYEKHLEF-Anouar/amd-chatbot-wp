@@ -60,7 +60,16 @@ class AMDChatbot_Public {
      * Resolve the visitor's IP address (best effort, sanitised).
      */
     private function get_client_ip() {
-        $ip = isset($_SERVER['REMOTE_ADDR']) ? wp_unslash($_SERVER['REMOTE_ADDR']) : '';
+        $ip = '';
+        if (isset($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+            $parts = explode(',', $_SERVER['HTTP_X_FORWARDED_FOR']);
+            $ip = trim(reset($parts));
+        } elseif (isset($_SERVER['HTTP_CLIENT_IP'])) {
+            $ip = $_SERVER['HTTP_CLIENT_IP'];
+        } elseif (isset($_SERVER['REMOTE_ADDR'])) {
+            $ip = $_SERVER['REMOTE_ADDR'];
+        }
+        $ip = wp_unslash($ip);
         $ip = filter_var($ip, FILTER_VALIDATE_IP);
         return $ip ?: '0.0.0.0';
     }
@@ -103,8 +112,10 @@ class AMDChatbot_Public {
         $appearance = get_option('amd_chatbot_appearance', array());
         $settings   = get_option('amd_chatbot_settings', array());
 
-        // Don't render the widget until an API key is configured.
-        if (empty($settings['api_key'])) {
+        // Don't render the widget until at least one API key is configured.
+        $keys = get_option('amd_chatbot_keys', array());
+        $has_configured_key = !empty($keys['claude']) || !empty($keys['gemini']) || !empty($keys['openai']);
+        if (!$has_configured_key && empty($settings['api_key'])) {
             return;
         }
 
@@ -786,18 +797,28 @@ class AMDChatbot_Public {
                 dropdown.classList.remove('active');
             });
 
+            // Secure Session Token Generator Helper
+            function generateSessionToken() {
+                if (window.crypto && crypto.randomUUID) {
+                    return crypto.randomUUID().replace(/-/g, '');
+                } else if (window.crypto && crypto.getRandomValues) {
+                    const array = new Uint8Array(16);
+                    crypto.getRandomValues(array);
+                    return Array.from(array, dec => dec.toString(16).padStart(2, '0')).join('');
+                }
+                return 'tok_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+            }
+
             // Session persistence
             let sessionToken = localStorage.getItem('amd_chat_session');
             if (!sessionToken || !/^[A-Za-z0-9_-]{8,64}$/.test(sessionToken)) {
-                sessionToken = (window.crypto && crypto.randomUUID)
-                    ? crypto.randomUUID().replace(/-/g, '')
-                    : 'tok_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+                sessionToken = generateSessionToken();
                 localStorage.setItem('amd_chat_session', sessionToken);
             }
 
             // Start New Chat
             startNewChatBtn.addEventListener('click', () => {
-                sessionToken = 'tok_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+                sessionToken = generateSessionToken();
                 localStorage.setItem('amd_chat_session', sessionToken);
                 msgBox.innerHTML = '';
                 appendMessage('bot', CFG.welcome);
@@ -832,7 +853,7 @@ class AMDChatbot_Public {
             deleteChatBtn.addEventListener('click', () => {
                 if (confirm('Voulez-vous supprimer tout l\'historique de cette discussion ?')) {
                     localStorage.removeItem('amd_chat_session');
-                    sessionToken = 'tok_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+                    sessionToken = generateSessionToken();
                     localStorage.setItem('amd_chat_session', sessionToken);
                     msgBox.innerHTML = '';
                     appendMessage('bot', CFG.welcome);
@@ -1170,7 +1191,14 @@ class AMDChatbot_Public {
         }
 
         $settings = get_option('amd_chatbot_settings', array());
-        $api_key  = $settings['api_key'] ?? '';
+        $provider = $settings['provider'] ?? 'claude';
+        $keys     = get_option('amd_chatbot_keys', array());
+        $encrypted_key = $keys[$provider] ?? '';
+        if (!empty($encrypted_key)) {
+            $api_key = amd_chatbot_decrypt_key($encrypted_key);
+        } else {
+            $api_key = $settings['api_key'] ?? '';
+        }
         if (empty($api_key)) {
             return new WP_REST_Response(array('error' => 'API key not configured.'), 500);
         }
@@ -1214,11 +1242,12 @@ class AMDChatbot_Public {
             $system_prompt .= "\n\nVoici des informations vérifiées issues de la base de connaissances pour t'aider :\n" . $matched_context;
         }
 
-        // 4. Conversation history for context.
-        $history = $wpdb->get_results($wpdb->prepare(
-            "SELECT role, content FROM $table_messages WHERE session_id = %d ORDER BY id ASC LIMIT 10",
+        // 4. Conversation history for context (fetch last 30 messages in descending order and reverse for chronological context).
+        $history_raw = $wpdb->get_results($wpdb->prepare(
+            "SELECT role, content FROM $table_messages WHERE session_id = %d ORDER BY id DESC LIMIT 30",
             $session_id
         ));
+        $history = array_reverse($history_raw);
         $messages = $this->build_normalized_history($history);
         if (empty($messages)) {
             $messages = array(array('role' => 'user', 'content' => $message));
@@ -1292,6 +1321,7 @@ class AMDChatbot_Public {
 
         $full_response = '';
         $error_buffer  = '';
+        $stream_buffer = ''; // line accumulator to handle fragmented packets
 
         $ch = curl_init('https://api.anthropic.com/v1/messages');
         curl_setopt($ch, CURLOPT_POST, true);
@@ -1304,14 +1334,19 @@ class AMDChatbot_Public {
             'content-type: application/json',
         ));
 
-        curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $data) use (&$full_response, &$error_buffer) {
+        curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $data) use (&$full_response, &$error_buffer, &$stream_buffer) {
             $http_code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
             // On an HTTP error the body is a JSON error object, not SSE — buffer it.
             if ($http_code >= 400) {
                 $error_buffer .= $data;
                 return strlen($data);
             }
-            foreach (explode("\n", $data) as $line) {
+            
+            $stream_buffer .= $data;
+            $lines = explode("\n", $stream_buffer);
+            $stream_buffer = array_pop($lines); // hold trailing partial line back
+
+            foreach ($lines as $line) {
                 if (strpos($line, 'data: ') !== 0) {
                     continue;
                 }
@@ -1462,9 +1497,14 @@ class AMDChatbot_Public {
     private function query_knowledge_base($message) {
         $words = array_filter(array_map('trim', explode(' ', $message)));
         $clean_words = array();
+        $stop_words = array(
+            'avec', 'pour', 'dans', 'plus', 'mais', 'cette', 'tout', 'sans', 'sont', 'faire',
+            'notre', 'votre', 'leur', 'leurs', 'elle', 'elles', 'nous', 'vous', 'dans', 'cette',
+            'what', 'with', 'this', 'that', 'from', 'have', 'they', 'them', 'their', 'your', 'about'
+        );
         foreach ($words as $word) {
             $word = strtolower(trim(preg_replace('/[^\p{L}\p{N}\s]/u', '', $word)));
-            if (strlen($word) > 3) {
+            if (strlen($word) > 3 && !in_array($word, $stop_words, true)) {
                 $clean_words[] = $word;
             }
         }
@@ -1521,6 +1561,7 @@ class AMDChatbot_Public {
 
         $full_response = '';
         $error_buffer  = '';
+        $stream_buffer = ''; // line accumulator to handle fragmented packets
 
         $ch = curl_init('https://api.openai.com/v1/chat/completions');
         curl_setopt($ch, CURLOPT_POST, true);
@@ -1532,13 +1573,18 @@ class AMDChatbot_Public {
             'Content-Type: application/json',
         ));
 
-        curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $data) use (&$full_response, &$error_buffer) {
+        curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $data) use (&$full_response, &$error_buffer, &$stream_buffer) {
             $http_code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
             if ($http_code >= 400) {
                 $error_buffer .= $data;
                 return strlen($data);
             }
-            foreach (explode("\n", $data) as $line) {
+            
+            $stream_buffer .= $data;
+            $lines = explode("\n", $stream_buffer);
+            $stream_buffer = array_pop($lines); // hold trailing partial line back
+
+            foreach ($lines as $line) {
                 $line = trim($line);
                 if (strpos($line, 'data: ') !== 0) {
                     continue;
