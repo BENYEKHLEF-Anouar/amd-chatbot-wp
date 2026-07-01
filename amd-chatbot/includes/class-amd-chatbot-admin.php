@@ -2078,18 +2078,30 @@ class AMDChatbot_Admin {
                 wp_send_json_error($body['error']['message'], 400);
             }
             if (isset($body['models']) && is_array($body['models'])) {
+                // Non-text modalities to hide (image e.g. "nano banana", video, audio,
+                // TTS, embeddings, answering-QA) so only chat models remain.
+                $gemini_deny = array('embedding', 'image', 'imagen', 'veo', 'tts', 'audio', 'aqa');
                 foreach ($body['models'] as $model_item) {
-                    if (isset($model_item['name'])) {
-                        $raw_name = $model_item['name'];
-                        $model_id = (strpos($raw_name, 'models/') === 0) ? substr($raw_name, 7) : $raw_name;
-                        if (isset($model_item['supportedGenerationMethods']) && !in_array('generateContent', $model_item['supportedGenerationMethods'], true)) {
-                            continue;
-                        }
-                        $models[] = array(
-                            'id'   => $model_id,
-                            'name' => $model_item['displayName'] ?? $model_id,
-                        );
+                    if (!isset($model_item['name'])) {
+                        continue;
                     }
+                    $raw_name = $model_item['name'];
+                    $model_id = (strpos($raw_name, 'models/') === 0) ? substr($raw_name, 7) : $raw_name;
+                    // Must support text generation.
+                    if (isset($model_item['supportedGenerationMethods']) && !in_array('generateContent', $model_item['supportedGenerationMethods'], true)) {
+                        continue;
+                    }
+                    // Drop non-text models by id keyword.
+                    $lc = strtolower($model_id);
+                    foreach ($gemini_deny as $bad) {
+                        if (strpos($lc, $bad) !== false) {
+                            continue 2;
+                        }
+                    }
+                    $models[] = array(
+                        'id'   => $model_id,
+                        'name' => $model_item['displayName'] ?? $model_id,
+                    );
                 }
             }
         } elseif ($provider === 'openai') {
@@ -2108,21 +2120,37 @@ class AMDChatbot_Admin {
                 wp_send_json_error($body['error']['message'], 400);
             }
             if (isset($body['data']) && is_array($body['data'])) {
+                // Chat-capable families…
+                $openai_allow = array('gpt-', 'chatgpt-', 'o1', 'o3', 'o4');
+                // …minus non-text / non-chat variants (audio, image, realtime,
+                // transcription, TTS, web-search, legacy completions, embeddings…).
+                $openai_deny = array('audio', 'realtime', 'transcribe', 'tts', 'image', 'search', 'instruct', 'embedding', 'moderation', 'dall-e');
                 foreach ($body['data'] as $model_item) {
-                    if (isset($model_item['id'])) {
-                        $model_id = $model_item['id'];
-                        if (
-                            strpos($model_id, 'gpt-') === 0 || 
-                            strpos($model_id, 'o1-') === 0 || 
-                            strpos($model_id, 'o3-') === 0 || 
-                            strpos($model_id, 'chatgpt-') === 0
-                        ) {
-                            $models[] = array(
-                                'id'   => $model_id,
-                                'name' => $model_id,
-                            );
+                    if (!isset($model_item['id'])) {
+                        continue;
+                    }
+                    $model_id = $model_item['id'];
+                    $lc = strtolower($model_id);
+
+                    $allowed = false;
+                    foreach ($openai_allow as $prefix) {
+                        if (strpos($lc, $prefix) === 0) {
+                            $allowed = true;
+                            break;
                         }
                     }
+                    if (!$allowed) {
+                        continue;
+                    }
+                    foreach ($openai_deny as $bad) {
+                        if (strpos($lc, $bad) !== false) {
+                            continue 2;
+                        }
+                    }
+                    $models[] = array(
+                        'id'   => $model_id,
+                        'name' => $model_id,
+                    );
                 }
                 usort($models, function($a, $b) {
                     return strcasecmp($a['name'], $b['name']);
