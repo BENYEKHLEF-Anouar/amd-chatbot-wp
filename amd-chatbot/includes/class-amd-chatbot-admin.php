@@ -30,6 +30,28 @@ class AMDChatbot_Admin {
         add_action('admin_post_amd_chatbot_clear_all_knowledge', array($this, 'clear_all_knowledge'));
         add_action('admin_post_amd_chatbot_bulk_delete_knowledge', array($this, 'bulk_delete_knowledge'));
         add_action('wp_ajax_amd_chatbot_fetch_models', array($this, 'ajax_fetch_models'));
+        add_action('admin_notices', array($this, 'maybe_salt_warning'));
+    }
+
+    /**
+     * Warn admins when WordPress security salts are missing, so they know the
+     * stored API keys are protected only by the generated per-site fallback salt
+     * and should add proper salts to wp-config.php.
+     */
+    public function maybe_salt_warning() {
+        if (!current_user_can('manage_options') || !function_exists('amd_chatbot_missing_wp_salts')) {
+            return;
+        }
+        if (!amd_chatbot_missing_wp_salts()) {
+            return;
+        }
+        echo '<div class="notice notice-warning"><p><strong>AMD Chatbot :</strong> '
+            . esc_html__(
+                "Les clés de sécurité WordPress (SECURE_AUTH_KEY / AUTH_KEY) sont absentes. Vos clés API sont chiffrées avec une clé de secours générée localement — pour une protection optimale, ajoutez des salts uniques à votre fichier wp-config.php.",
+                'amd-chatbot'
+            )
+            . ' <a href="https://api.wordpress.org/secret-key/1.1/salt/" target="_blank" rel="noopener noreferrer">'
+            . esc_html__('Générer des salts', 'amd-chatbot') . '</a></p></div>';
     }
 
     /**
@@ -196,6 +218,54 @@ class AMDChatbot_Admin {
      */
     private function clean_quote_slashes($value) {
         return str_replace('\\', '', (string) $value);
+    }
+
+    /**
+     * Derive a human-readable device type and operating system from a raw
+     * User-Agent string. Best-effort heuristics — good enough for a history log.
+     *
+     * @return array{device:string, os:string}
+     */
+    private function parse_user_agent($ua) {
+        $ua = (string) $ua;
+        if ($ua === '') {
+            return array('device' => '—', 'os' => '—');
+        }
+
+        // Operating system.
+        if (preg_match('/Windows NT 10/i', $ua))      $os = 'Windows 10/11';
+        elseif (preg_match('/Windows NT 6\.3/i', $ua)) $os = 'Windows 8.1';
+        elseif (preg_match('/Windows NT 6\.1/i', $ua)) $os = 'Windows 7';
+        elseif (preg_match('/Windows/i', $ua))         $os = 'Windows';
+        elseif (preg_match('/iPhone|iPad|iPod/i', $ua)) $os = 'iOS';
+        elseif (preg_match('/Mac OS X/i', $ua))        $os = 'macOS';
+        elseif (preg_match('/Android/i', $ua))         $os = 'Android';
+        elseif (preg_match('/Linux/i', $ua))           $os = 'Linux';
+        else                                            $os = 'Inconnu';
+
+        // Device type.
+        if (preg_match('/iPad|Tablet/i', $ua))                       $device = 'Tablette';
+        elseif (preg_match('/Mobi|iPhone|Android.*Mobile/i', $ua))   $device = 'Mobile';
+        else                                                          $device = 'Ordinateur';
+
+        return array('device' => $device, 'os' => $os);
+    }
+
+    /**
+     * Compact a URL to "host/path" (truncated) for display in a narrow cell.
+     */
+    private function short_url($url) {
+        $url = (string) $url;
+        if ($url === '') {
+            return '';
+        }
+        $parts = wp_parse_url($url);
+        if (!$parts || empty($parts['host'])) {
+            $short = $url;
+        } else {
+            $short = $parts['host'] . ($parts['path'] ?? '');
+        }
+        return mb_strlen($short) > 40 ? mb_substr($short, 0, 37) . '…' : $short;
     }
 
     /**
@@ -591,7 +661,7 @@ class AMDChatbot_Admin {
                             <!-- Subcard 2: File Upload -->
                             <div class="amd-subcard">
                                 <h3 class="amd-subcard-title">
-                                    <span class="dashicons dashicons-document" style="font-size: 18px; width: 18px; height: 18px; color: #2271b1; vertical-align: middle; margin-right: 6px;"></span>
+                                    <span class="dashicons dashicons-media-document" style="font-size: 18px; width: 18px; height: 18px; color: #2271b1; vertical-align: middle; margin-right: 6px;"></span>
                                     <span>Importer un Fichier (.txt, .json)</span>
                                 </h3>
                                 <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" enctype="multipart/form-data">
@@ -770,23 +840,55 @@ class AMDChatbot_Admin {
                                     <tr>
                                         <th style="width: 30px; text-align: center; padding: 12px 6px;"><input type="checkbox" id="select-all-sessions"></th>
                                         <th>Date</th>
-                                        <th>Token Session</th>
-                                        <th>Adresse IP</th>
-                                        <th>Nombre de Messages</th>
-                                        <th>Création</th>
+                                        <th>Token</th>
+                                        <th>Visiteur</th>
+                                        <th>Appareil</th>
+                                        <th>Page</th>
+                                        <th>Msgs</th>
                                         <th>Actions</th>
                                     </tr>
                                 </thead>
                                 <tbody>
                                     <?php foreach ($sessions as $session) : ?>
-                                        <?php $session_date = substr((string)$session->updated_at, 0, 10); ?>
-                                        <tr class="amd-session-row" data-token="<?php echo esc_attr($session->session_token); ?>" data-ip="<?php echo esc_attr($session->ip_address); ?>" data-count="<?php echo esc_attr($session->msg_count); ?>" data-date="<?php echo esc_attr($session_date); ?>">
+                                        <?php
+                                        $session_date = substr((string)$session->updated_at, 0, 10);
+                                        $ua_info = $this->parse_user_agent($session->user_agent ?? '');
+                                        $region = ($session->region ?? '') !== '' ? $session->region : '—';
+                                        $source_url = $session->source_url ?? '';
+                                        ?>
+                                        <tr class="amd-session-row"
+                                            data-token="<?php echo esc_attr($session->session_token); ?>"
+                                            data-ip="<?php echo esc_attr($session->ip_address); ?>"
+                                            data-region="<?php echo esc_attr($region); ?>"
+                                            data-device="<?php echo esc_attr($ua_info['device']); ?>"
+                                            data-os="<?php echo esc_attr($ua_info['os']); ?>"
+                                            data-page="<?php echo esc_attr($source_url); ?>"
+                                            data-created="<?php echo esc_attr($session->created_at); ?>"
+                                            data-updated="<?php echo esc_attr($session->updated_at); ?>"
+                                            data-count="<?php echo esc_attr($session->msg_count); ?>"
+                                            data-date="<?php echo esc_attr($session_date); ?>">
                                             <td style="text-align: center; padding: 12px 6px;"><input type="checkbox" class="session-select-checkbox" name="session_tokens[]" value="<?php echo esc_attr($session->session_token); ?>"></td>
-                                            <td><?php echo esc_html($session->updated_at); ?></td>
-                                            <td><code><?php echo esc_html($session->session_token); ?></code></td>
-                                            <td><?php echo esc_html($session->ip_address); ?></td>
-                                            <td><span class="amd-badge amd-badge-success"><?php echo esc_html($session->msg_count); ?> messages</span></td>
-                                            <td><?php echo esc_html($session->created_at); ?></td>
+                                            <td style="white-space: nowrap;">
+                                                <span><?php echo esc_html($session->updated_at); ?></span>
+                                                <span class="description" style="display: block; font-size: 11px; color: #646970;">Créé : <?php echo esc_html($session->created_at); ?></span>
+                                            </td>
+                                            <td><code style="font-size: 11px; cursor: help;" title="<?php echo esc_attr($session->session_token); ?>"><?php echo esc_html(substr((string)$session->session_token, 0, 12)); ?>…</code></td>
+                                            <td style="white-space: nowrap;">
+                                                <span><?php echo esc_html($session->ip_address); ?></span>
+                                                <span class="description" style="display: block; font-size: 11px; color: #646970;"><?php echo esc_html($region); ?></span>
+                                            </td>
+                                            <td style="white-space: nowrap;">
+                                                <span><?php echo esc_html($ua_info['device']); ?></span>
+                                                <span class="description" style="display: block; font-size: 11px; color: #646970;"><?php echo esc_html($ua_info['os']); ?></span>
+                                            </td>
+                                            <td style="max-width: 180px;">
+                                                <?php if ($source_url !== '') : ?>
+                                                    <a href="<?php echo esc_url($source_url); ?>" target="_blank" rel="noopener noreferrer" title="<?php echo esc_attr($source_url); ?>" style="display: inline-block; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom;"><?php echo esc_html($this->short_url($source_url)); ?></a>
+                                                <?php else : ?>
+                                                    —
+                                                <?php endif; ?>
+                                            </td>
+                                            <td><span class="amd-badge amd-badge-success"><?php echo esc_html($session->msg_count); ?></span></td>
                                             <td>
                                                 <div style="display: flex; gap: 6px; align-items: center;">
                                                     <button type="button" class="amd-btn amd-btn-secondary view-chat-btn" style="padding: 4px 10px; display: inline-flex; align-items: center; gap: 4px;" data-token="<?php echo esc_attr($session->session_token); ?>">
@@ -993,6 +1095,35 @@ class AMDChatbot_Admin {
                     const dateInput = document.getElementById('conv-date');
                     const rows = document.querySelectorAll('.amd-session-row');
                     const selectAllCheckbox = document.getElementById('select-all-sessions');
+
+                    // Read the per-session metadata carried on each row's data-* attributes,
+                    // so exports can include IP / region / device / page without extra requests.
+                    function getSessionMeta(token) {
+                        const row = document.querySelector('.amd-session-row[data-token="' + (window.CSS && CSS.escape ? CSS.escape(token) : token) + '"]');
+                        if (!row) return {};
+                        return {
+                            ip: row.getAttribute('data-ip') || '',
+                            region: row.getAttribute('data-region') || '',
+                            device: row.getAttribute('data-device') || '',
+                            os: row.getAttribute('data-os') || '',
+                            page: row.getAttribute('data-page') || '',
+                            created_at: row.getAttribute('data-created') || '',
+                            updated_at: row.getAttribute('data-updated') || ''
+                        };
+                    }
+
+                    // Plain-text header block describing a session, used by TXT exports.
+                    function sessionMetaTextBlock(token) {
+                        const m = getSessionMeta(token);
+                        let b = 'Session      : ' + token + '\n';
+                        if (m.ip)         b += 'Adresse IP   : ' + m.ip + '\n';
+                        if (m.region)     b += 'Région       : ' + m.region + '\n';
+                        if (m.device || m.os) b += 'Appareil     : ' + [m.device, m.os].filter(Boolean).join(' · ') + '\n';
+                        if (m.page)       b += 'Page         : ' + m.page + '\n';
+                        if (m.created_at) b += 'Créé le      : ' + m.created_at + '\n';
+                        if (m.updated_at) b += 'Dernière act.: ' + m.updated_at + '\n';
+                        return b;
+                    }
                     
                     function filterSessions() {
                         const query = searchInput ? searchInput.value.toLowerCase().trim() : '';
@@ -1134,7 +1265,8 @@ class AMDChatbot_Admin {
                                             let finalTxt = 'EXPORT DE MULTIPLES DISCUSSIONS AMD CHATBOT\n';
                                             finalTxt += '===============================================\n\n';
                                             results.forEach(res => {
-                                                finalTxt += '=== DISCUSSION SESSION : ' + res.token + ' ===\n';
+                                                finalTxt += '=== DISCUSSION ===\n';
+                                                finalTxt += sessionMetaTextBlock(res.token) + '\n';
                                                 if (res.history && res.history.length > 0) {
                                                     res.history.forEach(m => {
                                                         const roleName = m.role === 'user' ? 'Visiteur' : 'Assistant';
@@ -1158,6 +1290,7 @@ class AMDChatbot_Admin {
                                             // JSON export
                                             const exportData = results.map(res => ({
                                                 session_token: res.token,
+                                                metadata: getSessionMeta(res.token),
                                                 messages: res.history.map(m => ({
                                                     role: m.role,
                                                     content: m.content
@@ -1199,11 +1332,15 @@ class AMDChatbot_Admin {
                                 this.disabled = false;
                                 if (history && history.length > 0) {
                                     if (format === 'json') {
-                                        const cleanHistory = history.map(m => ({
-                                            role: m.role,
-                                            content: m.content
-                                        }));
-                                        const blob = new Blob([JSON.stringify(cleanHistory, null, 2)], { type: 'application/json;charset=utf-8' });
+                                        const exportData = {
+                                            session_token: token,
+                                            metadata: getSessionMeta(token),
+                                            messages: history.map(m => ({
+                                                role: m.role,
+                                                content: m.content
+                                            }))
+                                        };
+                                        const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json;charset=utf-8' });
                                         const url = URL.createObjectURL(blob);
                                         const a = document.createElement('a');
                                         a.href = url;
@@ -1211,8 +1348,9 @@ class AMDChatbot_Admin {
                                         a.click();
                                         URL.revokeObjectURL(url);
                                     } else {
-                                        let transcript = 'Historique Discussion - AMD Chatbot (' + token + ')\n';
-                                        transcript += '==================================================\n\n';
+                                        let transcript = 'Historique Discussion - AMD Chatbot\n';
+                                        transcript += '==================================================\n';
+                                        transcript += sessionMetaTextBlock(token) + '\n';
                                         history.forEach(m => {
                                             const roleName = m.role === 'user' ? 'Visiteur' : 'Assistant';
                                             let text = m.content;
@@ -1519,23 +1657,46 @@ class AMDChatbot_Admin {
             wp_die(__('Security token validation failed.'));
         }
 
-        $url = esc_url_raw($_POST['crawl_url']);
+        $url = esc_url_raw(wp_unslash($_POST['crawl_url'] ?? ''));
         if (empty($url)) {
             wp_redirect(admin_url('admin.php?page=amd-chatbot&error=empty-url'));
             exit;
         }
 
-        // Check if the URL is blacklisted in exclusions
+        // Only ever fetch http(s) URLs — blocks file://, ftp://, gopher://, etc.,
+        // which could otherwise be used to reach the local filesystem or services.
+        $scheme = strtolower((string) wp_parse_url($url, PHP_URL_SCHEME));
+        if (!in_array($scheme, array('http', 'https'), true)) {
+            wp_die(esc_html__('Seules les URLs http(s) peuvent être indexées.', 'amd-chatbot'));
+        }
+
+        // Blacklist check. Match on the normalised host+path rather than a raw
+        // substring of the whole URL, so scheme/credentials/query tricks (e.g.
+        // "https://evil.com/?x=/private") can't slip a blocked target past it.
+        $parsed    = wp_parse_url($url);
+        $host_path = strtolower(($parsed['host'] ?? '') . ($parsed['path'] ?? ''));
         $exclusions_raw = get_option('amd_chatbot_exclusions', '');
         $exclusions = array_filter(array_map('trim', explode("\n", str_replace("\r", "", $exclusions_raw))));
         foreach ($exclusions as $exclude_rule) {
-            if (!empty($exclude_rule) && strpos($url, $exclude_rule) !== false) {
+            $rule = strtolower(trim($exclude_rule));
+            // Normalise a rule entered as a full URL down to host+path as well.
+            $rule_parsed = wp_parse_url($rule);
+            if (!empty($rule_parsed['host'])) {
+                $rule = $rule_parsed['host'] . ($rule_parsed['path'] ?? '');
+            }
+            $rule = trim($rule, '/');
+            if ($rule !== '' && strpos($host_path, $rule) !== false) {
                 wp_die(sprintf(__('L\'URL [%s] ne peut pas être indexée car elle correspond à une règle d\'exclusion : %s'), esc_url($url), esc_html($exclude_rule)));
             }
         }
 
-        // Use WordPress HTTP API to request URL
-        $response = wp_safe_remote_get($url, array('timeout' => 15));
+        // Fetch via the safe HTTP API: wp_safe_remote_get blocks private/loopback
+        // IPs (SSRF), and we cap redirects and response size as extra guards.
+        $response = wp_safe_remote_get($url, array(
+            'timeout'             => 15,
+            'redirection'         => 3,
+            'limit_response_size' => 2 * MB_IN_BYTES,
+        ));
         if (is_wp_error($response)) {
             wp_die(__('Failed to retrieve the webpage. Error: ') . $response->get_error_message());
         }
@@ -1553,6 +1714,10 @@ class AMDChatbot_Admin {
         // Compact duplicate whitespace
         $clean_text = preg_replace('/\s+/', ' ', $clean_text);
         $clean_text = trim($clean_text);
+
+        // Neutralise prompt-injection payloads planted in the crawled page before
+        // it ever reaches the knowledge base (defence against indirect injection).
+        $clean_text = amd_chatbot_neutralize_untrusted($clean_text);
 
         // Fetch page title
         $title = $url;
@@ -1637,6 +1802,9 @@ class AMDChatbot_Admin {
         } else {
             $content = sanitize_textarea_field($content);
         }
+
+        // Neutralise any prompt-injection payload before indexing the file.
+        $content = amd_chatbot_neutralize_untrusted($content);
 
         // Check if content hash already exists to prevent duplicate indexing
         $hash = md5($content);
@@ -1856,10 +2024,10 @@ class AMDChatbot_Admin {
         $provider = sanitize_text_field($_POST['provider'] ?? '');
         $api_key = sanitize_text_field($_POST['api_key'] ?? '');
 
-        // If the key is empty or masked, load the saved key
+        // If the key is empty or masked, load the saved (encrypted, per-provider) key.
         if ($api_key === '' || strpos($api_key, '••••') !== false) {
-            $settings = get_option('amd_chatbot_settings', array());
-            $api_key = $settings['api_key'] ?? '';
+            $keys = get_option('amd_chatbot_keys', array());
+            $api_key = !empty($keys[$provider]) ? amd_chatbot_decrypt_key($keys[$provider]) : '';
         }
 
         if (empty($api_key)) {

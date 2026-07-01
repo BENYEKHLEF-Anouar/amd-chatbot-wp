@@ -30,6 +30,7 @@ $options = array(
     'amd_chatbot_exclusions',
     'amd_chatbot_db_version',
     'amd_chatbot_keys',
+    'amd_chatbot_fallback_salt',
 );
 foreach ($options as $option) {
     delete_option($option);
