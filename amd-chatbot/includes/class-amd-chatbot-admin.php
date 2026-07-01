@@ -604,7 +604,7 @@ class AMDChatbot_Admin {
                         <div class="amd-form-row">
                             <label for="visibility_type">Pages où afficher le widget</label>
                             <div class="amd-form-field">
-                                <select id="visibility_type" name="visibility_type" class="amd-input-text" onchange="
+                                <select id="visibility_type" name="visibility_type" class="amd-input-text" style="max-width: 420px; width: 100%;" onchange="
                                     if (this.value === 'all') {
                                         document.getElementById('visibility-pages-row').style.display = 'none';
                                     } else {
