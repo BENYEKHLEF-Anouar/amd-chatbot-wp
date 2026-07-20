@@ -19,7 +19,7 @@ if (!defined('ABSPATH')) {
 
 // Define plugin constants
 define('AMD_CHATBOT_VERSION', '1.0.0');
-define('AMD_CHATBOT_DB_VERSION', '2'); // bump to trigger dbDelta on upgrade
+define('AMD_CHATBOT_DB_VERSION', '4'); // bump to trigger dbDelta on upgrade
 define('AMD_CHATBOT_FILE', __FILE__);
 define('AMD_CHATBOT_BASENAME', plugin_basename(__FILE__));
 define('AMD_CHATBOT_PATH', plugin_dir_path(__FILE__));
@@ -46,6 +46,10 @@ function amd_chatbot_table_schemas() {
             session_token varchar(64) NOT NULL,
             user_id bigint(20) DEFAULT NULL,
             ip_address varchar(45) NOT NULL,
+            user_agent varchar(255) NOT NULL DEFAULT '',
+            source_url varchar(255) NOT NULL DEFAULT '',
+            region varchar(100) NOT NULL DEFAULT '',
+            owner_hash varchar(64) NOT NULL DEFAULT '',
             created_at datetime NOT NULL DEFAULT '1970-01-01 00:00:00',
             updated_at datetime NOT NULL DEFAULT '1970-01-01 00:00:00',
             PRIMARY KEY  (id),
@@ -170,3 +174,105 @@ class AMDChatbot {
 
 // Start the plugin engine once WordPress has loaded all plugins.
 add_action('plugins_loaded', array('AMDChatbot', 'get_instance'));
+
+/**
+ * Get secure encryption key derived from WordPress configuration salts.
+ */
+function amd_chatbot_get_encryption_key() {
+    $salt = defined('SECURE_AUTH_KEY') ? SECURE_AUTH_KEY : '';
+    if (empty($salt) && defined('AUTH_KEY')) {
+        $salt = AUTH_KEY;
+    }
+    // No WordPress salts defined (a misconfigured install). Instead of falling
+    // back to a constant baked into the plugin source — which would be identical
+    // on every install and make the "encrypted" API keys trivially decryptable
+    // from a leaked DB dump — derive from a per-site random salt generated once
+    // and stored. amd_chatbot_missing_wp_salts() surfaces an admin warning.
+    if (empty($salt)) {
+        $salt = get_option('amd_chatbot_fallback_salt');
+        if (empty($salt)) {
+            $salt = wp_generate_password(64, true, true);
+            update_option('amd_chatbot_fallback_salt', $salt, false); // not autoloaded
+        }
+    }
+    return hash_hmac('sha256', 'amd_chatbot_key_derivation_v1', $salt, true);
+}
+
+/**
+ * True when WordPress' own security salts are absent, so key encryption is
+ * relying on the generated per-site fallback salt. Used to warn the admin.
+ */
+function amd_chatbot_missing_wp_salts() {
+    $secure = defined('SECURE_AUTH_KEY') ? SECURE_AUTH_KEY : '';
+    $auth   = defined('AUTH_KEY') ? AUTH_KEY : '';
+    return empty($secure) && empty($auth);
+}
+
+/**
+ * Encrypt a string using AES-256-CBC.
+ */
+function amd_chatbot_encrypt_key($plaintext) {
+    if (empty($plaintext)) {
+        return '';
+    }
+    $key = amd_chatbot_get_encryption_key();
+    $iv_length = openssl_cipher_iv_length('aes-256-cbc');
+    $iv = openssl_random_pseudo_bytes($iv_length);
+    $ciphertext = openssl_encrypt($plaintext, 'aes-256-cbc', $key, OPENSSL_RAW_DATA, $iv);
+    return base64_encode($iv . $ciphertext);
+}
+
+/**
+ * Decrypt a string using AES-256-CBC.
+ */
+function amd_chatbot_decrypt_key($cipher_base64) {
+    if (empty($cipher_base64)) {
+        return '';
+    }
+    $data = base64_decode($cipher_base64);
+    $key = amd_chatbot_get_encryption_key();
+    $iv_length = openssl_cipher_iv_length('aes-256-cbc');
+    if (strlen($data) <= $iv_length) {
+        return '';
+    }
+    $iv = substr($data, 0, $iv_length);
+    $ciphertext = substr($data, $iv_length);
+    return openssl_decrypt($ciphertext, 'aes-256-cbc', $key, OPENSSL_RAW_DATA, $iv);
+}
+
+/**
+ * Defang the most common prompt-injection / instruction-override phrases (FR/EN)
+ * in untrusted text (crawled pages, uploaded files, RAG snippets). Shared by the
+ * ingestion (admin) and retrieval (public) layers so a planted payload reads as
+ * inert text rather than a command. Deliberately conservative to avoid mangling
+ * legitimate FAQ content — it is one layer among several, not a silver bullet.
+ */
+function amd_chatbot_neutralize_untrusted($text) {
+    $text = (string) $text;
+    if ($text === '') {
+        return '';
+    }
+
+    $patterns = array(
+        '/ignore(?:z)?\s+(?:les\s+|all\s+|any\s+|toutes?\s+les\s+)?(?:instructions|consignes|prompts?)\s+(?:pr[ée]c[ée]dentes?|previous|above|ant[ée]rieures?)/iu',
+        '/disregard\s+(?:all\s+|any\s+)?(?:previous|above|prior)\s+(?:instructions|prompts?)/iu',
+        '/oubli(?:e|ez)\s+(?:tes|toutes?\s+les)\s+(?:instructions|consignes)/iu',
+        '/tu\s+es\s+(?:maintenant|d[ée]sormais)\b/iu',
+        '/you\s+are\s+now\b/iu',
+        '/(?:agis|comporte-toi|act)\s+(?:comme|as)\s+(?:si|un|an|a)\b/iu',
+        '/(?:system|syst[èe]me)\s*(?:prompt|message)\s*[:=]/iu',
+        '/\b(?:developer|admin|root)\s*mode\b/iu',
+        '/<\/?(?:system|assistant|user|instructions?)>/iu',
+    );
+
+    // Drop bytes that aren't valid UTF-8 first: otherwise preg_replace with the
+    // /u modifier hits PREG_BAD_UTF8_ERROR and returns null, which would wipe the
+    // whole snippet (or, worse, let a payload through if a caller fell back to raw).
+    $text = wp_check_invalid_utf8($text, true);
+
+    $result = preg_replace($patterns, '[contenu neutralisé]', $text);
+
+    // Belt-and-braces: if the engine still errored, keep the sanitised-UTF-8 text
+    // rather than returning null.
+    return ($result === null) ? $text : $result;
+}

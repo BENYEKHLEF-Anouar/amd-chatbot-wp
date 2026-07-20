@@ -25,11 +25,33 @@ class AMDChatbot_Admin {
         add_action('admin_post_amd_chatbot_crawl_url', array($this, 'crawl_url'));
         add_action('admin_post_amd_chatbot_upload_file', array($this, 'upload_file'));
         add_action('admin_post_amd_chatbot_save_exclusions', array($this, 'save_exclusions'));
-        add_action('admin_post_amd_chatbot_delete_knowledge', array($this, 'delete_knowledge'));
         add_action('admin_post_amd_chatbot_bulk_delete_sessions', array($this, 'bulk_delete_sessions'));
         add_action('admin_post_amd_chatbot_add_manual_knowledge', array($this, 'add_manual_knowledge'));
         add_action('admin_post_amd_chatbot_clear_all_knowledge', array($this, 'clear_all_knowledge'));
         add_action('admin_post_amd_chatbot_bulk_delete_knowledge', array($this, 'bulk_delete_knowledge'));
+        add_action('wp_ajax_amd_chatbot_fetch_models', array($this, 'ajax_fetch_models'));
+        add_action('admin_notices', array($this, 'maybe_salt_warning'));
+    }
+
+    /**
+     * Warn admins when WordPress security salts are missing, so they know the
+     * stored API keys are protected only by the generated per-site fallback salt
+     * and should add proper salts to wp-config.php.
+     */
+    public function maybe_salt_warning() {
+        if (!current_user_can('manage_options') || !function_exists('amd_chatbot_missing_wp_salts')) {
+            return;
+        }
+        if (!amd_chatbot_missing_wp_salts()) {
+            return;
+        }
+        echo '<div class="notice notice-warning"><p><strong>AMD Chatbot :</strong> '
+            . esc_html__(
+                "Les clés de sécurité WordPress (SECURE_AUTH_KEY / AUTH_KEY) sont absentes. Vos clés API sont chiffrées avec une clé de secours générée localement — pour une protection optimale, ajoutez des salts uniques à votre fichier wp-config.php.",
+                'amd-chatbot'
+            )
+            . ' <a href="https://api.wordpress.org/secret-key/1.1/salt/" target="_blank" rel="noopener noreferrer">'
+            . esc_html__('Générer des salts', 'amd-chatbot') . '</a></p></div>';
     }
 
     /**
@@ -59,6 +81,8 @@ class AMDChatbot_Admin {
         }
         
         wp_add_inline_style('wp-admin', "
+            .amd-spin { animation: amd-spin 1.2s linear infinite; }
+            @keyframes amd-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
             .amd-dashboard { max-width: 1200px; margin: 20px 20px 20px 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen-Sans, Ubuntu, Cantarell, sans-serif; }
             .amd-card { background: #fff; border: 1px solid #c3c4c7; border-radius: 4px; box-shadow: 0 1px 1px rgba(0,0,0,.04); padding: 24px; margin-bottom: 20px; }
             .amd-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; border-bottom: 1px solid #f0f0f1; padding-bottom: 16px; }
@@ -80,6 +104,7 @@ class AMDChatbot_Admin {
             
             .amd-input-text { padding: 8px 12px; border: 1px solid #8c8f94; border-radius: 4px; font-size: 14px; color: #2c3338; width: 100%; max-width: 500px; box-sizing: border-box; outline: none; transition: border-color 0.15s ease-in-out, box-shadow 0.15s ease-in-out; background-color: #fff; }
             .amd-input-text:focus { border-color: #2271b1; box-shadow: 0 0 0 1px #2271b1; outline: 2px solid transparent; }
+            .amd-input-masked { -webkit-text-security: disc !important; text-security: disc !important; }
             
             select.amd-input-text {
                 max-width: 280px;
@@ -196,6 +221,54 @@ class AMDChatbot_Admin {
     }
 
     /**
+     * Derive a human-readable device type and operating system from a raw
+     * User-Agent string. Best-effort heuristics — good enough for a history log.
+     *
+     * @return array{device:string, os:string}
+     */
+    private function parse_user_agent($ua) {
+        $ua = (string) $ua;
+        if ($ua === '') {
+            return array('device' => '—', 'os' => '—');
+        }
+
+        // Operating system.
+        if (preg_match('/Windows NT 10/i', $ua))      $os = 'Windows 10/11';
+        elseif (preg_match('/Windows NT 6\.3/i', $ua)) $os = 'Windows 8.1';
+        elseif (preg_match('/Windows NT 6\.1/i', $ua)) $os = 'Windows 7';
+        elseif (preg_match('/Windows/i', $ua))         $os = 'Windows';
+        elseif (preg_match('/iPhone|iPad|iPod/i', $ua)) $os = 'iOS';
+        elseif (preg_match('/Mac OS X/i', $ua))        $os = 'macOS';
+        elseif (preg_match('/Android/i', $ua))         $os = 'Android';
+        elseif (preg_match('/Linux/i', $ua))           $os = 'Linux';
+        else                                            $os = 'Inconnu';
+
+        // Device type.
+        if (preg_match('/iPad|Tablet/i', $ua))                       $device = 'Tablette';
+        elseif (preg_match('/Mobi|iPhone|Android.*Mobile/i', $ua))   $device = 'Mobile';
+        else                                                          $device = 'Ordinateur';
+
+        return array('device' => $device, 'os' => $os);
+    }
+
+    /**
+     * Compact a URL to "host/path" (truncated) for display in a narrow cell.
+     */
+    private function short_url($url) {
+        $url = (string) $url;
+        if ($url === '') {
+            return '';
+        }
+        $parts = wp_parse_url($url);
+        if (!$parts || empty($parts['host'])) {
+            $short = $url;
+        } else {
+            $short = $parts['host'] . ($parts['path'] ?? '');
+        }
+        return mb_strlen($short) > 40 ? mb_substr($short, 0, 37) . '…' : $short;
+    }
+
+    /**
      * Render the Admin Dashboard
      */
     public function render_dashboard() {
@@ -208,7 +281,7 @@ class AMDChatbot_Admin {
 
         // Resolve the active tab server-side (from ?tab=) so the correct tab renders
         // immediately — no flash of the General tab before JS kicks in.
-        $allowed_tabs = array('general', 'appearance', 'knowledge', 'conversations');
+        $allowed_tabs = array('general', 'keys', 'appearance', 'knowledge', 'conversations');
         $tab_param = isset($_GET['tab']) ? sanitize_key($_GET['tab']) : 'general';
         if (!in_array($tab_param, $allowed_tabs, true)) {
             $tab_param = 'general';
@@ -222,6 +295,22 @@ class AMDChatbot_Admin {
         $table_sessions = $wpdb->prefix . 'amd_chatbot_sessions';
         $sessions = $wpdb->get_results("SELECT s.*, count(m.id) as msg_count FROM $table_sessions s LEFT JOIN {$wpdb->prefix}amd_chatbot_messages m ON s.id = m.session_id GROUP BY s.id ORDER BY s.updated_at DESC LIMIT 20");
         ?>
+        <?php 
+        $keys = get_option('amd_chatbot_keys', array());
+        $has_keys = array(
+            'claude' => !empty($keys['claude']),
+            'gemini' => !empty($keys['gemini']),
+            'openai' => !empty($keys['openai']),
+        );
+        ?>
+        <script>
+            var amdChatbotAdmin = {
+                ajaxurl: '<?php echo esc_url(admin_url('admin-ajax.php')); ?>',
+                security: '<?php echo esc_js(wp_create_nonce('amd_chatbot_admin_ajax')); ?>',
+                savedModel: '<?php echo esc_js($settings['model'] ?? ''); ?>',
+                hasKeys: <?php echo wp_json_encode($has_keys); ?>
+            };
+        </script>
         <div class="wrap amd-dashboard">
             <h1 class="screen-reader-text">AMD Chatbot — Administration</h1>
             <?php
@@ -277,6 +366,7 @@ class AMDChatbot_Admin {
 
                 <div class="amd-tabs">
                     <button class="amd-tab-link <?php echo $active_tab === 'tab-general' ? 'active' : ''; ?>" data-target="tab-general">Paramètres Généraux</button>
+                    <button class="amd-tab-link <?php echo $active_tab === 'tab-keys' ? 'active' : ''; ?>" data-target="tab-keys">Gestion des Clés API</button>
                     <button class="amd-tab-link <?php echo $active_tab === 'tab-appearance' ? 'active' : ''; ?>" data-target="tab-appearance">Apparence du Widget</button>
                     <button class="amd-tab-link <?php echo $active_tab === 'tab-knowledge' ? 'active' : ''; ?>" data-target="tab-knowledge">Base de Connaissances</button>
                     <button class="amd-tab-link <?php echo $active_tab === 'tab-conversations' ? 'active' : ''; ?>" data-target="tab-conversations">Conversations</button>
@@ -296,21 +386,12 @@ class AMDChatbot_Admin {
                                     if (this.value === 'gemini') {
                                         document.getElementById('api_key_label').textContent = 'Clé API Google (Gemini)';
                                         document.getElementById('api_key').placeholder = 'AIzaSy...';
-                                        document.getElementById('claude_models').style.display = 'none';
-                                        document.getElementById('gemini_models').style.display = 'block';
-                                        document.getElementById('openai_models').style.display = 'none';
                                     } else if (this.value === 'openai') {
                                         document.getElementById('api_key_label').textContent = 'Clé API OpenAI (ChatGPT)';
                                         document.getElementById('api_key').placeholder = 'sk-...';
-                                        document.getElementById('claude_models').style.display = 'none';
-                                        document.getElementById('gemini_models').style.display = 'none';
-                                        document.getElementById('openai_models').style.display = 'block';
                                     } else {
                                         document.getElementById('api_key_label').textContent = 'Clé API Anthropic (Claude)';
                                         document.getElementById('api_key').placeholder = 'sk-ant-...';
-                                        document.getElementById('claude_models').style.display = 'block';
-                                        document.getElementById('gemini_models').style.display = 'none';
-                                        document.getElementById('openai_models').style.display = 'none';
                                     }
                                 ">
                                     <option value="claude" <?php selected($settings['provider'] ?? 'claude', 'claude'); ?>>Anthropic Claude</option>
@@ -319,56 +400,18 @@ class AMDChatbot_Admin {
                                 </select>
                             </div>
                         </div>
-                        <div class="amd-form-row">
-                            <label id="api_key_label" for="api_key">
-                                <?php 
-                                $curr_provider = $settings['provider'] ?? 'claude';
-                                if ($curr_provider === 'gemini') {
-                                    echo 'Clé API Google (Gemini)';
-                                } elseif ($curr_provider === 'openai') {
-                                    echo 'Clé API OpenAI (ChatGPT)';
-                                } else {
-                                    echo 'Clé API Anthropic (Claude)';
-                                }
-                                ?>
-                            </label>
-                            <div class="amd-form-field">
-                                <?php $has_key = !empty($settings['api_key']); ?>
-                                <input type="password" id="api_key" name="api_key" class="amd-input-text" autocomplete="off"
-                                       value=""
-                                       placeholder="<?php echo $has_key ? '•••••••••••• (clé enregistrée — laisser vide pour conserver)' : (($curr_provider === 'gemini') ? 'AIzaSy...' : (($curr_provider === 'openai') ? 'sk-...' : 'sk-ant-...')); ?>">
-                                <p class="description">
-                                     <?php if ($has_key) : ?>
-                                         Une clé API est déjà enregistrée. Laissez ce champ vide pour la conserver, ou saisissez une nouvelle clé pour la remplacer.
-                                     <?php else : ?>
-                                         Votre clé API est requise pour valider les requêtes. Elle est stockée en base de données et n'est jamais renvoyée au navigateur.
-                                     <?php endif; ?>
-                                </p>
-                            </div>
-                        </div>
+
                         <div class="amd-form-row">
                             <label for="model">Modèle IA</label>
-                            <div class="amd-form-field">
-                                <!-- Claude models -->
-                                <select id="claude_models" name="model_claude" class="amd-input-text" style="display: <?php echo (($settings['provider'] ?? 'claude') === 'claude') ? 'block' : 'none'; ?>;">
-                                    <option value="claude-opus-4-8" <?php selected($settings['model'] ?? '', 'claude-opus-4-8'); ?>>Claude Opus 4.8 (Recommandé)</option>
-                                    <option value="claude-sonnet-4-6" <?php selected($settings['model'] ?? '', 'claude-sonnet-4-6'); ?>>Claude Sonnet 4.6 (Équilibré)</option>
-                                    <option value="claude-haiku-4-5" <?php selected($settings['model'] ?? '', 'claude-haiku-4-5'); ?>>Claude Haiku 4.5 (Rapide)</option>
+                            <div class="amd-form-field" style="display: flex; gap: 8px; align-items: center;">
+                                <select id="model" name="model" class="amd-input-text" style="max-width: 320px;">
+                                    <option value="">Chargement des modèles...</option>
                                 </select>
- 
-                                <!-- Gemini models -->
-                                <select id="gemini_models" name="model_gemini" class="amd-input-text" style="display: <?php echo (($settings['provider'] ?? 'claude') === 'gemini') ? 'block' : 'none'; ?>;">
-                                    <option value="gemini-2.5-flash" <?php selected($settings['model'] ?? '', 'gemini-2.5-flash'); ?>>Gemini 2.5 Flash (Rapide)</option>
-                                    <option value="gemini-2.5-pro" <?php selected($settings['model'] ?? '', 'gemini-2.5-pro'); ?>>Gemini 2.5 Pro (Avancé)</option>
-                                    <option value="gemini-1.5-flash" <?php selected($settings['model'] ?? '', 'gemini-1.5-flash'); ?>>Gemini 1.5 Flash (Hérité)</option>
-                                </select>
-
-                                <!-- OpenAI models -->
-                                <select id="openai_models" name="model_openai" class="amd-input-text" style="display: <?php echo (($settings['provider'] ?? 'claude') === 'openai') ? 'block' : 'none'; ?>;">
-                                    <option value="gpt-4o-mini" <?php selected($settings['model'] ?? '', 'gpt-4o-mini'); ?>>GPT-4o Mini (Rapide & Économe)</option>
-                                    <option value="gpt-4o" <?php selected($settings['model'] ?? '', 'gpt-4o'); ?>>GPT-4o (Avancé)</option>
-                                    <option value="gpt-3.5-turbo" <?php selected($settings['model'] ?? '', 'gpt-3.5-turbo'); ?>>GPT-3.5 Turbo (Hérité)</option>
-                                </select>
+                                <button type="button" id="btn-fetch-models" class="amd-btn amd-btn-secondary" style="height: 38px; padding: 0 14px;">
+                                    <span class="dashicons dashicons-update" style="font-size: 16px; width: 16px; height: 16px; margin-right: 4px; vertical-align: middle;"></span>
+                                    <span>Actualiser</span>
+                                </button>
+                                <span id="fetch-models-spinner" style="display: none; color: #2271b1; font-size: 18px; width: 18px; height: 18px; line-height: 18px; margin-left: 4px;" class="dashicons dashicons-update amd-spin"></span>
                             </div>
                         </div>
                         <div class="amd-form-row">
@@ -407,7 +450,80 @@ class AMDChatbot_Admin {
                         </div>
                     </div>
 
-                    <!-- TAB 2: APPEARANCE -->
+                    <!-- TAB 2: GESTION DES CLÉS API -->
+                    <div id="tab-keys" class="amd-tab-content <?php echo $active_tab === 'tab-keys' ? 'active' : ''; ?>">
+                        <p class="description" style="margin-bottom: 20px;">
+                            Saisissez vos clés API pour les différents fournisseurs. Pour des raisons de sécurité, toutes les clés sont chiffrées en base de données à l'aide de l'algorithme AES-256-CBC avec une clé dérivée de vos configurations WordPress.
+                        </p>
+                        
+                        <?php
+                        $keys = get_option('amd_chatbot_keys', array());
+                        $claude_raw = !empty($keys['claude']) ? amd_chatbot_decrypt_key($keys['claude']) : '';
+                        $gemini_raw = !empty($keys['gemini']) ? amd_chatbot_decrypt_key($keys['gemini']) : '';
+                        $openai_raw = !empty($keys['openai']) ? amd_chatbot_decrypt_key($keys['openai']) : '';
+
+                        $claude_placeholder = !empty($claude_raw) ? esc_attr(substr($claude_raw, 0, 8)) . '•••••••• (Clé enregistrée)' : 'sk-ant-...';
+                        $gemini_placeholder = !empty($gemini_raw) ? esc_attr(substr($gemini_raw, 0, 8)) . '•••••••• (Clé enregistrée)' : 'AIzaSy...';
+                        $openai_placeholder = !empty($openai_raw) ? esc_attr(substr($openai_raw, 0, 8)) . '•••••••• (Clé enregistrée)' : 'sk-...';
+                        ?>
+
+                        <!-- Claude Key Field -->
+                        <div class="amd-form-row">
+                            <label for="key_claude">Clé API Anthropic (Claude)</label>
+                            <div class="amd-form-field">
+                                <input type="text" id="key_claude" name="key_claude" class="amd-input-text amd-input-masked" autocomplete="new-password"
+                                       value=""
+                                       placeholder="<?php echo $claude_placeholder; ?>">
+                                <?php if (!empty($claude_raw)) : ?>
+                                    <span class="amd-badge amd-badge-success" style="margin-top: 6px; display: inline-block;">Configurée</span>
+                                    <p class="description" style="font-family: monospace; font-size: 11px; margin-top: 4px;">
+                                        Empreinte SHA-256 : <?php echo esc_html(substr(hash('sha256', $claude_raw), 0, 16)); ?>...
+                                    </p>
+                                <?php endif; ?>
+                            </div>
+                        </div>
+
+                        <!-- Gemini Key Field -->
+                        <div class="amd-form-row">
+                            <label for="key_gemini">Clé API Google (Gemini)</label>
+                            <div class="amd-form-field">
+                                <input type="text" id="key_gemini" name="key_gemini" class="amd-input-text amd-input-masked" autocomplete="new-password"
+                                       value=""
+                                       placeholder="<?php echo $gemini_placeholder; ?>">
+                                <?php if (!empty($gemini_raw)) : ?>
+                                    <span class="amd-badge amd-badge-success" style="margin-top: 6px; display: inline-block;">Configurée</span>
+                                    <p class="description" style="font-family: monospace; font-size: 11px; margin-top: 4px;">
+                                        Empreinte SHA-256 : <?php echo esc_html(substr(hash('sha256', $gemini_raw), 0, 16)); ?>...
+                                    </p>
+                                <?php endif; ?>
+                            </div>
+                        </div>
+
+                        <!-- OpenAI Key Field -->
+                        <div class="amd-form-row">
+                            <label for="key_openai">Clé API OpenAI (ChatGPT)</label>
+                            <div class="amd-form-field">
+                                <input type="text" id="key_openai" name="key_openai" class="amd-input-text amd-input-masked" autocomplete="new-password"
+                                       value=""
+                                       placeholder="<?php echo $openai_placeholder; ?>">
+                                <?php if (!empty($openai_raw)) : ?>
+                                    <span class="amd-badge amd-badge-success" style="margin-top: 6px; display: inline-block;">Configurée</span>
+                                    <p class="description" style="font-family: monospace; font-size: 11px; margin-top: 4px;">
+                                        Empreinte SHA-256 : <?php echo esc_html(substr(hash('sha256', $openai_raw), 0, 16)); ?>...
+                                    </p>
+                                <?php endif; ?>
+                            </div>
+                        </div>
+
+                        <div style="margin-top: 20px; padding-top: 16px; border-top: 1px solid #f0f0f1;">
+                            <button type="submit" class="amd-btn">
+                                <span class="dashicons dashicons-saved" style="font-size: 16px; width: 16px; height: 16px; margin-right: 4px; vertical-align: middle;"></span>
+                                <span>Enregistrer les Clés API</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- TAB 3: APPEARANCE -->
                     <div id="tab-appearance" class="amd-tab-content <?php echo $active_tab === 'tab-appearance' ? 'active' : ''; ?>">
                         <div class="amd-form-row">
                             <label for="title">Titre du Widget</label>
@@ -488,7 +604,7 @@ class AMDChatbot_Admin {
                         <div class="amd-form-row">
                             <label for="visibility_type">Pages où afficher le widget</label>
                             <div class="amd-form-field">
-                                <select id="visibility_type" name="visibility_type" class="amd-input-text" onchange="
+                                <select id="visibility_type" name="visibility_type" class="amd-input-text" style="max-width: 420px; width: 100%;" onchange="
                                     if (this.value === 'all') {
                                         document.getElementById('visibility-pages-row').style.display = 'none';
                                     } else {
@@ -545,7 +661,7 @@ class AMDChatbot_Admin {
                             <!-- Subcard 2: File Upload -->
                             <div class="amd-subcard">
                                 <h3 class="amd-subcard-title">
-                                    <span class="dashicons dashicons-document" style="font-size: 18px; width: 18px; height: 18px; color: #2271b1; vertical-align: middle; margin-right: 6px;"></span>
+                                    <span class="dashicons dashicons-media-document" style="font-size: 18px; width: 18px; height: 18px; color: #2271b1; vertical-align: middle; margin-right: 6px;"></span>
                                     <span>Importer un Fichier (.txt, .json)</span>
                                 </h3>
                                 <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" enctype="multipart/form-data">
@@ -724,23 +840,55 @@ class AMDChatbot_Admin {
                                     <tr>
                                         <th style="width: 30px; text-align: center; padding: 12px 6px;"><input type="checkbox" id="select-all-sessions"></th>
                                         <th>Date</th>
-                                        <th>Token Session</th>
-                                        <th>Adresse IP</th>
-                                        <th>Nombre de Messages</th>
-                                        <th>Création</th>
+                                        <th>Token</th>
+                                        <th>Visiteur</th>
+                                        <th>Appareil</th>
+                                        <th>Page</th>
+                                        <th>Msgs</th>
                                         <th>Actions</th>
                                     </tr>
                                 </thead>
                                 <tbody>
                                     <?php foreach ($sessions as $session) : ?>
-                                        <?php $session_date = substr((string)$session->updated_at, 0, 10); ?>
-                                        <tr class="amd-session-row" data-token="<?php echo esc_attr($session->session_token); ?>" data-ip="<?php echo esc_attr($session->ip_address); ?>" data-count="<?php echo esc_attr($session->msg_count); ?>" data-date="<?php echo esc_attr($session_date); ?>">
+                                        <?php
+                                        $session_date = substr((string)$session->updated_at, 0, 10);
+                                        $ua_info = $this->parse_user_agent($session->user_agent ?? '');
+                                        $region = ($session->region ?? '') !== '' ? $session->region : '—';
+                                        $source_url = $session->source_url ?? '';
+                                        ?>
+                                        <tr class="amd-session-row"
+                                            data-token="<?php echo esc_attr($session->session_token); ?>"
+                                            data-ip="<?php echo esc_attr($session->ip_address); ?>"
+                                            data-region="<?php echo esc_attr($region); ?>"
+                                            data-device="<?php echo esc_attr($ua_info['device']); ?>"
+                                            data-os="<?php echo esc_attr($ua_info['os']); ?>"
+                                            data-page="<?php echo esc_attr($source_url); ?>"
+                                            data-created="<?php echo esc_attr($session->created_at); ?>"
+                                            data-updated="<?php echo esc_attr($session->updated_at); ?>"
+                                            data-count="<?php echo esc_attr($session->msg_count); ?>"
+                                            data-date="<?php echo esc_attr($session_date); ?>">
                                             <td style="text-align: center; padding: 12px 6px;"><input type="checkbox" class="session-select-checkbox" name="session_tokens[]" value="<?php echo esc_attr($session->session_token); ?>"></td>
-                                            <td><?php echo esc_html($session->updated_at); ?></td>
-                                            <td><code><?php echo esc_html($session->session_token); ?></code></td>
-                                            <td><?php echo esc_html($session->ip_address); ?></td>
-                                            <td><span class="amd-badge amd-badge-success"><?php echo esc_html($session->msg_count); ?> messages</span></td>
-                                            <td><?php echo esc_html($session->created_at); ?></td>
+                                            <td style="white-space: nowrap;">
+                                                <span><?php echo esc_html($session->updated_at); ?></span>
+                                                <span class="description" style="display: block; font-size: 11px; color: #646970;">Créé : <?php echo esc_html($session->created_at); ?></span>
+                                            </td>
+                                            <td><code style="font-size: 11px; cursor: help;" title="<?php echo esc_attr($session->session_token); ?>"><?php echo esc_html(substr((string)$session->session_token, 0, 12)); ?>…</code></td>
+                                            <td style="white-space: nowrap;">
+                                                <span><?php echo esc_html($session->ip_address); ?></span>
+                                                <span class="description" style="display: block; font-size: 11px; color: #646970;"><?php echo esc_html($region); ?></span>
+                                            </td>
+                                            <td style="white-space: nowrap;">
+                                                <span><?php echo esc_html($ua_info['device']); ?></span>
+                                                <span class="description" style="display: block; font-size: 11px; color: #646970;"><?php echo esc_html($ua_info['os']); ?></span>
+                                            </td>
+                                            <td style="max-width: 180px;">
+                                                <?php if ($source_url !== '') : ?>
+                                                    <a href="<?php echo esc_url($source_url); ?>" target="_blank" rel="noopener noreferrer" title="<?php echo esc_attr($source_url); ?>" style="display: inline-block; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom;"><?php echo esc_html($this->short_url($source_url)); ?></a>
+                                                <?php else : ?>
+                                                    —
+                                                <?php endif; ?>
+                                            </td>
+                                            <td><span class="amd-badge amd-badge-success"><?php echo esc_html($session->msg_count); ?></span></td>
                                             <td>
                                                 <div style="display: flex; gap: 6px; align-items: center;">
                                                     <button type="button" class="amd-btn amd-btn-secondary view-chat-btn" style="padding: 4px 10px; display: inline-flex; align-items: center; gap: 4px;" data-token="<?php echo esc_attr($session->session_token); ?>">
@@ -947,6 +1095,35 @@ class AMDChatbot_Admin {
                     const dateInput = document.getElementById('conv-date');
                     const rows = document.querySelectorAll('.amd-session-row');
                     const selectAllCheckbox = document.getElementById('select-all-sessions');
+
+                    // Read the per-session metadata carried on each row's data-* attributes,
+                    // so exports can include IP / region / device / page without extra requests.
+                    function getSessionMeta(token) {
+                        const row = document.querySelector('.amd-session-row[data-token="' + (window.CSS && CSS.escape ? CSS.escape(token) : token) + '"]');
+                        if (!row) return {};
+                        return {
+                            ip: row.getAttribute('data-ip') || '',
+                            region: row.getAttribute('data-region') || '',
+                            device: row.getAttribute('data-device') || '',
+                            os: row.getAttribute('data-os') || '',
+                            page: row.getAttribute('data-page') || '',
+                            created_at: row.getAttribute('data-created') || '',
+                            updated_at: row.getAttribute('data-updated') || ''
+                        };
+                    }
+
+                    // Plain-text header block describing a session, used by TXT exports.
+                    function sessionMetaTextBlock(token) {
+                        const m = getSessionMeta(token);
+                        let b = 'Session      : ' + token + '\n';
+                        if (m.ip)         b += 'Adresse IP   : ' + m.ip + '\n';
+                        if (m.region)     b += 'Région       : ' + m.region + '\n';
+                        if (m.device || m.os) b += 'Appareil     : ' + [m.device, m.os].filter(Boolean).join(' · ') + '\n';
+                        if (m.page)       b += 'Page         : ' + m.page + '\n';
+                        if (m.created_at) b += 'Créé le      : ' + m.created_at + '\n';
+                        if (m.updated_at) b += 'Dernière act.: ' + m.updated_at + '\n';
+                        return b;
+                    }
                     
                     function filterSessions() {
                         const query = searchInput ? searchInput.value.toLowerCase().trim() : '';
@@ -1088,7 +1265,8 @@ class AMDChatbot_Admin {
                                             let finalTxt = 'EXPORT DE MULTIPLES DISCUSSIONS AMD CHATBOT\n';
                                             finalTxt += '===============================================\n\n';
                                             results.forEach(res => {
-                                                finalTxt += '=== DISCUSSION SESSION : ' + res.token + ' ===\n';
+                                                finalTxt += '=== DISCUSSION ===\n';
+                                                finalTxt += sessionMetaTextBlock(res.token) + '\n';
                                                 if (res.history && res.history.length > 0) {
                                                     res.history.forEach(m => {
                                                         const roleName = m.role === 'user' ? 'Visiteur' : 'Assistant';
@@ -1112,6 +1290,7 @@ class AMDChatbot_Admin {
                                             // JSON export
                                             const exportData = results.map(res => ({
                                                 session_token: res.token,
+                                                metadata: getSessionMeta(res.token),
                                                 messages: res.history.map(m => ({
                                                     role: m.role,
                                                     content: m.content
@@ -1153,11 +1332,15 @@ class AMDChatbot_Admin {
                                 this.disabled = false;
                                 if (history && history.length > 0) {
                                     if (format === 'json') {
-                                        const cleanHistory = history.map(m => ({
-                                            role: m.role,
-                                            content: m.content
-                                        }));
-                                        const blob = new Blob([JSON.stringify(cleanHistory, null, 2)], { type: 'application/json;charset=utf-8' });
+                                        const exportData = {
+                                            session_token: token,
+                                            metadata: getSessionMeta(token),
+                                            messages: history.map(m => ({
+                                                role: m.role,
+                                                content: m.content
+                                            }))
+                                        };
+                                        const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json;charset=utf-8' });
                                         const url = URL.createObjectURL(blob);
                                         const a = document.createElement('a');
                                         a.href = url;
@@ -1165,8 +1348,9 @@ class AMDChatbot_Admin {
                                         a.click();
                                         URL.revokeObjectURL(url);
                                     } else {
-                                        let transcript = 'Historique Discussion - AMD Chatbot (' + token + ')\n';
-                                        transcript += '==================================================\n\n';
+                                        let transcript = 'Historique Discussion - AMD Chatbot\n';
+                                        transcript += '==================================================\n';
+                                        transcript += sessionMetaTextBlock(token) + '\n';
                                         history.forEach(m => {
                                             const roleName = m.role === 'user' ? 'Visiteur' : 'Assistant';
                                             let text = m.content;
@@ -1247,6 +1431,108 @@ class AMDChatbot_Admin {
                             }
                         });
                     }
+
+                    // Dynamic Model Loading Controller
+                    const modelSelect = document.getElementById('model');
+                    const providerSelect = document.getElementById('provider');
+                    const fetchBtn = document.getElementById('btn-fetch-models');
+                    const spinner = document.getElementById('fetch-models-spinner');
+
+                    function updateModelDropdown(models, selectedVal) {
+                        modelSelect.innerHTML = '';
+                        if (!models || models.length === 0) {
+                            const opt = document.createElement('option');
+                            opt.value = '';
+                            opt.textContent = "Aucun modèle disponible.";
+                            modelSelect.appendChild(opt);
+                            return;
+                        }
+                        models.forEach(m => {
+                            const opt = document.createElement('option');
+                            opt.value = m.id;
+                            opt.textContent = m.name;
+                            if (m.id === selectedVal) {
+                                opt.selected = true;
+                            }
+                            modelSelect.appendChild(opt);
+                        });
+                    }
+
+                    function showModelSelectMessage(message) {
+                        modelSelect.innerHTML = '';
+                        const opt = document.createElement('option');
+                        opt.value = '';
+                        opt.textContent = message;
+                        modelSelect.appendChild(opt);
+                    }
+
+                    function fetchAvailableModels() {
+                        const provider = providerSelect.value;
+                        const keyField = document.getElementById('key_' + provider);
+                        const apiKey = keyField ? keyField.value.trim() : '';
+
+                        const hasSavedKey = amdChatbotAdmin.hasKeys[provider];
+
+                        // No key entered and no saved key is present -> clear dropdown
+                        if (!apiKey && !hasSavedKey) {
+                            showModelSelectMessage("Veuillez saisir votre clé API pour charger les modèles.");
+                            modelSelect.disabled = true;
+                            return;
+                        }
+
+                        modelSelect.disabled = false;
+                        showModelSelectMessage("Chargement des modèles...");
+                        if (spinner) spinner.style.display = 'inline-block';
+                        if (fetchBtn) fetchBtn.disabled = true;
+
+                        const formData = new FormData();
+                        formData.append('action', 'amd_chatbot_fetch_models');
+                        formData.append('security', amdChatbotAdmin.security);
+                        formData.append('provider', provider);
+                        formData.append('api_key', apiKey);
+
+                        fetch(amdChatbotAdmin.ajaxurl, {
+                            method: 'POST',
+                            body: formData
+                        })
+                        .then(r => r.json())
+                        .then(res => {
+                            if (res.success && res.data && res.data.models) {
+                                updateModelDropdown(res.data.models, amdChatbotAdmin.savedModel);
+                            } else {
+                                const errorMsg = (res.data && typeof res.data === 'string') ? res.data : "Erreur de chargement.";
+                                showModelSelectMessage("Erreur: " + errorMsg);
+                            }
+                        })
+                        .catch(() => {
+                            showModelSelectMessage("Erreur de connexion.");
+                        })
+                        .finally(() => {
+                            if (spinner) spinner.style.display = 'none';
+                            if (fetchBtn) fetchBtn.disabled = false;
+                        });
+                    }
+
+                    if (providerSelect && modelSelect) {
+                        providerSelect.addEventListener('change', fetchAvailableModels);
+                        
+                        // Attach listeners to all API key fields
+                        ['claude', 'gemini', 'openai'].forEach(p => {
+                            const input = document.getElementById('key_' + p);
+                            if (input) {
+                                input.addEventListener('change', fetchAvailableModels);
+                            }
+                        });
+
+                        if (fetchBtn) {
+                            fetchBtn.addEventListener('click', function(e) {
+                                e.preventDefault();
+                                fetchAvailableModels();
+                            });
+                        }
+                        // Run on load to fetch saved models if API key exists
+                        fetchAvailableModels();
+                    }
                 }
 
                 if (document.readyState === 'loading') {
@@ -1279,17 +1565,10 @@ class AMDChatbot_Admin {
         if (!in_array($provider, array('claude', 'gemini', 'openai'), true)) {
             $provider = 'claude';
         }
-        if ($provider === 'gemini') {
-            $model = sanitize_text_field($_POST['model_gemini'] ?? 'gemini-2.5-flash');
-        } elseif ($provider === 'openai') {
-            $model = sanitize_text_field($_POST['model_openai'] ?? 'gpt-4o-mini');
-        } else {
-            $model = sanitize_text_field($_POST['model_claude'] ?? 'claude-opus-4-8');
-        }
+        $model = sanitize_text_field($_POST['model'] ?? '');
 
-        // Keep the stored key when the password field is left blank.
-        $posted_key = isset($_POST['api_key']) ? trim((string) $_POST['api_key']) : '';
-        $api_key = ($posted_key !== '') ? sanitize_text_field($posted_key) : ($existing['api_key'] ?? '');
+        // Keep the legacy key just for backwards compatibility
+        $api_key = $existing['api_key'] ?? '';
 
         // Clamp numeric inputs to sane bounds.
         $temperature = floatval($_POST['temperature'] ?? 0.5);
@@ -1312,6 +1591,24 @@ class AMDChatbot_Admin {
             'enable_artifacts' => isset($_POST['enable_artifacts']) ? 1 : 0,
         );
         update_option('amd_chatbot_settings', $settings);
+
+        // Save encrypted API keys
+        $keys = get_option('amd_chatbot_keys', array());
+        
+        $post_claude = isset($_POST['key_claude']) ? trim((string) $_POST['key_claude']) : '';
+        $post_gemini = isset($_POST['key_gemini']) ? trim((string) $_POST['key_gemini']) : '';
+        $post_openai = isset($_POST['key_openai']) ? trim((string) $_POST['key_openai']) : '';
+
+        if ($post_claude !== '') {
+            $keys['claude'] = amd_chatbot_encrypt_key($post_claude);
+        }
+        if ($post_gemini !== '') {
+            $keys['gemini'] = amd_chatbot_encrypt_key($post_gemini);
+        }
+        if ($post_openai !== '') {
+            $keys['openai'] = amd_chatbot_encrypt_key($post_openai);
+        }
+        update_option('amd_chatbot_keys', $keys);
 
         // Save Appearance
         $posted_suggestions = $_POST['suggestions'] ?? '';
@@ -1340,7 +1637,7 @@ class AMDChatbot_Admin {
         // (a URL hash would not survive the server round-trip and causes a tab flash).
         $active_tab = isset($_POST['active_tab']) ? sanitize_key($_POST['active_tab']) : 'tab-general';
         $tab_slug = preg_replace('/^tab-/', '', $active_tab);
-        $allowed = array('general', 'appearance', 'knowledge', 'conversations');
+        $allowed = array('general', 'keys', 'appearance', 'knowledge', 'conversations');
         if (!in_array($tab_slug, $allowed, true)) {
             $tab_slug = 'general';
         }
@@ -1360,23 +1657,46 @@ class AMDChatbot_Admin {
             wp_die(__('Security token validation failed.'));
         }
 
-        $url = esc_url_raw($_POST['crawl_url']);
+        $url = esc_url_raw(wp_unslash($_POST['crawl_url'] ?? ''));
         if (empty($url)) {
             wp_redirect(admin_url('admin.php?page=amd-chatbot&error=empty-url'));
             exit;
         }
 
-        // Check if the URL is blacklisted in exclusions
+        // Only ever fetch http(s) URLs — blocks file://, ftp://, gopher://, etc.,
+        // which could otherwise be used to reach the local filesystem or services.
+        $scheme = strtolower((string) wp_parse_url($url, PHP_URL_SCHEME));
+        if (!in_array($scheme, array('http', 'https'), true)) {
+            wp_die(esc_html__('Seules les URLs http(s) peuvent être indexées.', 'amd-chatbot'));
+        }
+
+        // Blacklist check. Match on the normalised host+path rather than a raw
+        // substring of the whole URL, so scheme/credentials/query tricks (e.g.
+        // "https://evil.com/?x=/private") can't slip a blocked target past it.
+        $parsed    = wp_parse_url($url);
+        $host_path = strtolower(($parsed['host'] ?? '') . ($parsed['path'] ?? ''));
         $exclusions_raw = get_option('amd_chatbot_exclusions', '');
         $exclusions = array_filter(array_map('trim', explode("\n", str_replace("\r", "", $exclusions_raw))));
         foreach ($exclusions as $exclude_rule) {
-            if (!empty($exclude_rule) && strpos($url, $exclude_rule) !== false) {
+            $rule = strtolower(trim($exclude_rule));
+            // Normalise a rule entered as a full URL down to host+path as well.
+            $rule_parsed = wp_parse_url($rule);
+            if (!empty($rule_parsed['host'])) {
+                $rule = $rule_parsed['host'] . ($rule_parsed['path'] ?? '');
+            }
+            $rule = trim($rule, '/');
+            if ($rule !== '' && strpos($host_path, $rule) !== false) {
                 wp_die(sprintf(__('L\'URL [%s] ne peut pas être indexée car elle correspond à une règle d\'exclusion : %s'), esc_url($url), esc_html($exclude_rule)));
             }
         }
 
-        // Use WordPress HTTP API to request URL
-        $response = wp_safe_remote_get($url, array('timeout' => 15));
+        // Fetch via the safe HTTP API: wp_safe_remote_get blocks private/loopback
+        // IPs (SSRF), and we cap redirects and response size as extra guards.
+        $response = wp_safe_remote_get($url, array(
+            'timeout'             => 15,
+            'redirection'         => 3,
+            'limit_response_size' => 2 * MB_IN_BYTES,
+        ));
         if (is_wp_error($response)) {
             wp_die(__('Failed to retrieve the webpage. Error: ') . $response->get_error_message());
         }
@@ -1395,26 +1715,37 @@ class AMDChatbot_Admin {
         $clean_text = preg_replace('/\s+/', ' ', $clean_text);
         $clean_text = trim($clean_text);
 
+        // Neutralise prompt-injection payloads planted in the crawled page before
+        // it ever reaches the knowledge base (defence against indirect injection).
+        $clean_text = amd_chatbot_neutralize_untrusted($clean_text);
+
         // Fetch page title
         $title = $url;
         if (preg_match('/<title>(.*?)<\/title>/is', $body, $matches)) {
             $title = sanitize_text_field($matches[1]);
         }
 
-        // Insert into database
+        // Check if content hash already exists to prevent duplicate indexing
+        $hash = md5($clean_text);
         global $wpdb;
         $table_knowledge = $wpdb->prefix . 'amd_chatbot_knowledge';
+        $exists = $wpdb->get_var($wpdb->prepare("SELECT id FROM $table_knowledge WHERE hash = %s", $hash));
+        if ($exists) {
+            wp_redirect(admin_url('admin.php?page=amd-chatbot&tab=knowledge&crawled=1'));
+            exit;
+        }
+
+        // Insert into database (source_id defaults to NULL)
         $wpdb->insert(
             $table_knowledge,
             array(
                 'title' => $title,
                 'content' => $clean_text,
                 'source_type' => 'url',
-                'source_id' => null,
-                'hash' => md5($clean_text),
+                'hash' => $hash,
                 'created_at' => current_time('mysql')
             ),
-            array('%s', '%s', '%s', '%d', '%s', '%s')
+            array('%s', '%s', '%s', '%s', '%s')
         );
 
         wp_redirect(admin_url('admin.php?page=amd-chatbot&tab=knowledge&crawled=1'));
@@ -1472,20 +1803,30 @@ class AMDChatbot_Admin {
             $content = sanitize_textarea_field($content);
         }
 
-        // Insert into database
+        // Neutralise any prompt-injection payload before indexing the file.
+        $content = amd_chatbot_neutralize_untrusted($content);
+
+        // Check if content hash already exists to prevent duplicate indexing
+        $hash = md5($content);
         global $wpdb;
         $table_knowledge = $wpdb->prefix . 'amd_chatbot_knowledge';
+        $exists = $wpdb->get_var($wpdb->prepare("SELECT id FROM $table_knowledge WHERE hash = %s", $hash));
+        if ($exists) {
+            wp_redirect(admin_url('admin.php?page=amd-chatbot&tab=knowledge&uploaded=1'));
+            exit;
+        }
+
+        // Insert into database (source_id defaults to NULL)
         $wpdb->insert(
             $table_knowledge,
             array(
                 'title' => $title,
                 'content' => $content,
                 'source_type' => 'file',
-                'source_id' => null,
-                'hash' => md5($content),
+                'hash' => $hash,
                 'created_at' => current_time('mysql')
             ),
-            array('%s', '%s', '%s', '%d', '%s', '%s')
+            array('%s', '%s', '%s', '%s', '%s')
         );
 
         wp_redirect(admin_url('admin.php?page=amd-chatbot&tab=knowledge&uploaded=1'));
@@ -1514,23 +1855,7 @@ class AMDChatbot_Admin {
     /**
      * Action Handler: Delete a knowledge row from base
      */
-    public function delete_knowledge() {
-        if (!current_user_can('manage_options')) {
-            wp_die(__('Unauthorized user access.'));
-        }
 
-        $id = intval($_POST['id']);
-        if (!isset($_POST['amd_chatbot_del_nonce']) || !wp_verify_nonce($_POST['amd_chatbot_del_nonce'], 'amd_chatbot_del_knowledge_' . $id)) {
-            wp_die(__('Security token validation failed.'));
-        }
-
-        global $wpdb;
-        $table_knowledge = $wpdb->prefix . 'amd_chatbot_knowledge';
-        $wpdb->delete($table_knowledge, array('id' => $id), array('%d'));
-
-        wp_redirect(admin_url('admin.php?page=amd-chatbot&tab=knowledge&deleted=1'));
-        exit;
-    }
 
     /**
      * Action Handler: Delete conversations (single or bulk)
@@ -1598,19 +1923,27 @@ class AMDChatbot_Admin {
             exit;
         }
 
+        // Check if content hash already exists to prevent duplicate indexing
+        $hash = md5($content);
         global $wpdb;
         $table = $wpdb->prefix . 'amd_chatbot_knowledge';
+        $exists = $wpdb->get_var($wpdb->prepare("SELECT id FROM $table WHERE hash = %s", $hash));
+        if ($exists) {
+            wp_redirect(admin_url('admin.php?page=amd-chatbot&tab=knowledge&uploaded=1'));
+            exit;
+        }
+
+        // Insert into database (source_id defaults to NULL)
         $wpdb->insert(
             $table,
             array(
                 'title'       => $title,
                 'content'     => $content,
                 'source_type' => 'manual',
-                'source_id'   => null,
-                'hash'        => md5($content),
+                'hash'        => $hash,
                 'created_at'  => current_time('mysql'),
             ),
-            array('%s', '%s', '%s', '%d', '%s', '%s')
+            array('%s', '%s', '%s', '%s', '%s')
         );
 
         wp_redirect(admin_url('admin.php?page=amd-chatbot&tab=knowledge&uploaded=1'));
@@ -1677,5 +2010,154 @@ class AMDChatbot_Admin {
 
         wp_redirect(admin_url('admin.php?page=amd-chatbot&tab=knowledge'));
         exit;
+    }
+
+    /**
+     * AJAX Handler: Fetch available models from selected provider API dynamically.
+     */
+    public function ajax_fetch_models() {
+        check_ajax_referer('amd_chatbot_admin_ajax', 'security');
+        if (!current_user_can('manage_options')) {
+            wp_send_json_error(__('Unauthorized access.', 'amd-chatbot'), 403);
+        }
+
+        $provider = sanitize_text_field($_POST['provider'] ?? '');
+        $api_key = sanitize_text_field($_POST['api_key'] ?? '');
+
+        // If the key is empty or masked, load the saved (encrypted, per-provider) key.
+        if ($api_key === '' || strpos($api_key, '••••') !== false) {
+            $keys = get_option('amd_chatbot_keys', array());
+            $api_key = !empty($keys[$provider]) ? amd_chatbot_decrypt_key($keys[$provider]) : '';
+        }
+
+        if (empty($api_key)) {
+            wp_send_json_error(__('Clé API manquante.', 'amd-chatbot'), 400);
+        }
+
+        $models = array();
+
+        if ($provider === 'claude') {
+            $response = wp_safe_remote_get('https://api.anthropic.com/v1/models', array(
+                'headers' => array(
+                    'x-api-key'         => $api_key,
+                    'anthropic-version' => '2023-06-01',
+                    'content-type'      => 'application/json',
+                ),
+                'timeout' => 15,
+            ));
+            if (is_wp_error($response)) {
+                wp_send_json_error($response->get_error_message(), 500);
+            }
+            $body = json_decode(wp_remote_retrieve_body($response), true);
+            if (isset($body['error']['message'])) {
+                wp_send_json_error($body['error']['message'], 400);
+            }
+            if (isset($body['data']) && is_array($body['data'])) {
+                foreach ($body['data'] as $model_item) {
+                    if (isset($model_item['id'])) {
+                        $models[] = array(
+                            'id'   => $model_item['id'],
+                            'name' => $model_item['display_name'] ?? $model_item['id'],
+                        );
+                    }
+                }
+            }
+        } elseif ($provider === 'gemini') {
+            $response = wp_safe_remote_get('https://generativelanguage.googleapis.com/v1beta/models', array(
+                'headers' => array(
+                    'x-goog-api-key' => $api_key,
+                    'content-type'   => 'application/json',
+                ),
+                'timeout' => 15,
+            ));
+            if (is_wp_error($response)) {
+                wp_send_json_error($response->get_error_message(), 500);
+            }
+            $body = json_decode(wp_remote_retrieve_body($response), true);
+            if (isset($body['error']['message'])) {
+                wp_send_json_error($body['error']['message'], 400);
+            }
+            if (isset($body['models']) && is_array($body['models'])) {
+                // Non-text modalities to hide (image e.g. "nano banana", video, audio,
+                // TTS, embeddings, answering-QA) so only chat models remain.
+                $gemini_deny = array('embedding', 'image', 'imagen', 'veo', 'tts', 'audio', 'aqa');
+                foreach ($body['models'] as $model_item) {
+                    if (!isset($model_item['name'])) {
+                        continue;
+                    }
+                    $raw_name = $model_item['name'];
+                    $model_id = (strpos($raw_name, 'models/') === 0) ? substr($raw_name, 7) : $raw_name;
+                    // Must support text generation.
+                    if (isset($model_item['supportedGenerationMethods']) && !in_array('generateContent', $model_item['supportedGenerationMethods'], true)) {
+                        continue;
+                    }
+                    // Drop non-text models by id keyword.
+                    $lc = strtolower($model_id);
+                    foreach ($gemini_deny as $bad) {
+                        if (strpos($lc, $bad) !== false) {
+                            continue 2;
+                        }
+                    }
+                    $models[] = array(
+                        'id'   => $model_id,
+                        'name' => $model_item['displayName'] ?? $model_id,
+                    );
+                }
+            }
+        } elseif ($provider === 'openai') {
+            $response = wp_safe_remote_get('https://api.openai.com/v1/models', array(
+                'headers' => array(
+                    'Authorization' => 'Bearer ' . $api_key,
+                    'content-type'  => 'application/json',
+                ),
+                'timeout' => 15,
+            ));
+            if (is_wp_error($response)) {
+                wp_send_json_error($response->get_error_message(), 500);
+            }
+            $body = json_decode(wp_remote_retrieve_body($response), true);
+            if (isset($body['error']['message'])) {
+                wp_send_json_error($body['error']['message'], 400);
+            }
+            if (isset($body['data']) && is_array($body['data'])) {
+                // Chat-capable families…
+                $openai_allow = array('gpt-', 'chatgpt-', 'o1', 'o3', 'o4');
+                // …minus non-text / non-chat variants (audio, image, realtime,
+                // transcription, TTS, web-search, legacy completions, embeddings…).
+                $openai_deny = array('audio', 'realtime', 'transcribe', 'tts', 'image', 'search', 'instruct', 'embedding', 'moderation', 'dall-e');
+                foreach ($body['data'] as $model_item) {
+                    if (!isset($model_item['id'])) {
+                        continue;
+                    }
+                    $model_id = $model_item['id'];
+                    $lc = strtolower($model_id);
+
+                    $allowed = false;
+                    foreach ($openai_allow as $prefix) {
+                        if (strpos($lc, $prefix) === 0) {
+                            $allowed = true;
+                            break;
+                        }
+                    }
+                    if (!$allowed) {
+                        continue;
+                    }
+                    foreach ($openai_deny as $bad) {
+                        if (strpos($lc, $bad) !== false) {
+                            continue 2;
+                        }
+                    }
+                    $models[] = array(
+                        'id'   => $model_id,
+                        'name' => $model_id,
+                    );
+                }
+                usort($models, function($a, $b) {
+                    return strcasecmp($a['name'], $b['name']);
+                });
+            }
+        }
+
+        wp_send_json_success(array('models' => $models));
     }
 }
